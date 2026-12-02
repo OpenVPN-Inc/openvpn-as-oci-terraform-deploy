@@ -1,0 +1,164 @@
+#cloud-config
+# deployment_type=iac
+# Used when deployment_mode = "ubuntu": installs Access Server on a stock Ubuntu
+# image, then configures it. The sacli part must match cloud-config-marketplace.yaml.
+runcmd:
+  - |
+    # as.conf exists only after Access Server is initialized. Skip on re-runs.
+    if [ -f /usr/local/openvpn_as/etc/as.conf ]; then
+        exit 0
+    fi
+
+    # Oracle's default host firewall only allows SSH. Access Server NATs the VPN
+    # ports before that firewall sees them, so opening ports here would not help.
+    # The NSG and Access Server's own firewall already control access, so clear it.
+    nft flush ruleset
+    systemctl disable netfilter-persistent
+
+    # Wait for the network (needed for downloads and Let's Encrypt).
+    # Usually passes at once. The lines printed show in cloud-init-output.log.
+    for i in $(seq 1 60); do
+        systemctl is-active --quiet network-online.target && break
+        sleep 2
+    done
+    echo "network-online.target is $(systemctl is-active network-online.target) after $((i * 2)) seconds at most"
+    for i in $(seq 1 60); do
+        ip -4 route show default | grep -q . && break
+        sleep 2
+    done
+    echo "default route: $(ip -4 route show default | head -n1)"
+
+    # Wait until cloud-init switches apt to OCI's regional mirror, so package
+    # downloads do not fail early in boot.
+    for i in $(seq 1 120); do
+        grep -q '\.clouds\.archive\.ubuntu\.com' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null && break
+        sleep 1
+    done
+
+    # Ubuntu Minimal has no curl, and the installer download needs it.
+    apt-get update -qq
+    apt-get install -y curl
+
+    echo unattended-upgrades unattended-upgrades/enable_auto_updates boolean true | debconf-set-selections
+    dpkg-reconfigure -f noninteractive unattended-upgrades
+
+    bash -c 'bash <(curl -fsS https://packages.openvpn.net/as/install.sh) --yes --as-version=${as_version}'
+    apt-mark hold openvpn-as
+
+    . /usr/local/openvpn_as/etc/VERSION
+    printf '%s\n' "OpenVPN Access Server Appliance $AS_VERSION \n \l" > /etc/issue
+    printf '#!/bin/sh\necho "Welcome to OpenVPN Access Server Appliance %s"\n' "$AS_VERSION" > /etc/update-motd.d/00-header
+
+    SACLI="/usr/local/openvpn_as/scripts/sacli"
+
+    # Wait up to 60s for the API. Optional $1: extra pattern the status must match.
+    wait_for_as() {
+        local status
+        for _ in $(seq 1 60); do
+            status=$("$SACLI" status 2>/dev/null)
+            if echo "$status" | grep -q '"api": "on"' && { [ -z "$1" ] || echo "$status" | grep -q "$1"; }; then
+                return
+            fi
+            sleep 1
+        done
+    }
+
+    wait_for_as
+
+    # Get the public IP from "sacli IP" (OCI's metadata service does not report
+    # an ephemeral IP). A reserved IP is attached after boot, so poll up to 5 min.
+    PUBLIC_IP=""
+    PUBLIC_IP_VALID=false
+    for i in $(seq 1 60); do
+        PUBLIC_IP="$("$SACLI" IP 2>/dev/null)"
+        if printf '%s' "$PUBLIC_IP" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+            PUBLIC_IP_VALID=true
+            break
+        fi
+        sleep 5
+    done
+
+    if $PUBLIC_IP_VALID; then
+        "$SACLI" --key "host.name" --value "$PUBLIC_IP" ConfigPut
+    else
+        echo "Warning: 'sacli IP' did not return a usable IPv4 address ('$PUBLIC_IP'); leaving host.name unset."
+    fi
+    "$SACLI" --user "${admin_user}" --new_pass "${admin_password}" SetLocalPassword
+    "$SACLI" --key "dnsproxy.mode" --value "always" ConfigPut
+
+    %{ if enable_letsencrypt ~}
+    if $PUBLIC_IP_VALID; then
+        "$SACLI" --key "acme.ip_addresses.0" --value "$PUBLIC_IP" ConfigPut
+        "$SACLI" --key "acme.cert_profile" --value "shortlived" ConfigPut
+    else
+        echo "Let's Encrypt: no usable public IPv4 detected; skipping (self-signed certificate remains)."
+    fi
+    %{ endif ~}
+
+    "$SACLI" start
+
+    wait_for_as
+
+    %{ if enable_letsencrypt ~}
+    if $PUBLIC_IP_VALID; then
+        # Early in boot DNS may return only an IPv6 address for the ACME server
+        # (Errno 101). Wait until it is reachable, then retry up to 5 times.
+        # Success is judged by the certificate check, not by the sacli exit code.
+        acme_reachable() {
+            timeout 3 bash -c 'exec 3<>/dev/tcp/acme-v02.api.letsencrypt.org/443' 2>/dev/null
+        }
+        for i in $(seq 1 12); do
+            acme_reachable && break
+            sleep 5
+        done
+
+        ACME_OK=false
+        for i in $(seq 1 5); do
+            echo y | "$SACLI" AcmeRegisterAccount >/dev/null
+            "$SACLI" AcmeRequestCertificate
+
+            CERT_PEM="$("$SACLI" ConfigQuery 2>/dev/null | grep cs.cert | cut -d '"' -f 4 | sed 's/\\n/\n/g')"
+            if printf '%s' "$CERT_PEM" | openssl x509 -noout -issuer 2>/dev/null | grep -q "Let's Encrypt" \
+              && printf '%s' "$CERT_PEM" | openssl x509 -noout -ext subjectAltName 2>/dev/null | grep -q "IP Address:$${PUBLIC_IP}"; then
+                ACME_OK=true
+                break
+            fi
+            echo "Let's Encrypt attempt $${i}/5 failed; waiting for the network, then retrying."
+            for j in $(seq 1 12); do
+                acme_reachable && break
+                sleep 5
+            done
+        done
+
+        if $ACME_OK; then
+            echo "Access Server is configured with a Let's Encrypt certificate for $${PUBLIC_IP}."
+        else
+            echo "Let's Encrypt certificate request failed after 5 attempts; self-signed certificate may still be active."
+        fi
+    fi
+    %{ endif ~}
+
+    # Activation key: load the key from the stack. If none is given or it does not
+    # activate, load the built-in zero-connection key.
+    LICENSE='ewogICJub25jZSI6ICIzRjJBQTQ2RkFGMkNGRDVCOTRFN0M5RUE1RkIzMzgxRDE2RjkxREJBRkQyNDgwMzk5QzcxMDBERDcwREZERjE0IiwKICAic3Via2V5IjogIkRPTk9UUkVNT1ZFcE9UZEdNRmRLR09pX09SQUNMRVpFUk9DT05OZlRRX2U4YWI0Nzc2YmIyZGRiZjJkMDUwZjEzNmM2OTNkY2I5M2I4ZDUzZTQiLAogICJpYXQiOiAxNzkyMDY3OTk3Cn0='
+    ACTIVATION_KEY="$(printf '%s' "${activation_key}" | tr -d '[:space:]')"
+
+    subscription_not_configured() {
+        "$SACLI" SubscriptionStatus 2>/dev/null | grep -qE "'state'[[:space:]]*:[[:space:]]*'NOT_CONFIGURED'"
+    }
+
+    wait_for_as '"subscription": "on"'
+
+    USED_KEY="zero"
+    if [ -n "$ACTIVATION_KEY" ]; then
+        "$SACLI" -v "$ACTIVATION_KEY" loadsubscription >/dev/null 2>&1
+        USED_KEY="user"
+    fi
+    if [ -z "$ACTIVATION_KEY" ] || subscription_not_configured; then
+        if [ -n "$ACTIVATION_KEY" ]; then
+            echo "Activation key did not activate the subscription; applying the zero subscription."
+        fi
+        "$SACLI" -v "$LICENSE" loadsubscription >/dev/null
+        USED_KEY="zero"
+    fi
+    echo "Subscription applied: $USED_KEY key."
