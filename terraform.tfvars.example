@@ -1,0 +1,52 @@
+# Example values for local use. Copy to terraform.tfvars and edit.
+# terraform.tfvars is gitignored. Never commit real OCIDs or keys.
+# Resource Manager sets tenancy_ocid, region and compartment_ocid itself.
+# Only the first three values are required. The rest show the defaults.
+
+# Required
+tenancy_ocid     = "ocid1.tenancy.oc1..<unique_id>"
+region           = "us-ashburn-1"
+compartment_ocid = "ocid1.compartment.oc1..<unique_id>"
+
+# Deployment
+# deployment_mode is set at build time (ubuntu or marketplace). Override only for local tests.
+# deployment_mode = "marketplace"
+# as_version      = "3.2.4"   # Ubuntu mode only. Marketplace mode uses the pinned image.
+
+# Instance
+# availability_domain     = ""   # empty = first AD in the region
+# prefix                  = "openvpn-as"
+# shape                   = "VM.Standard.E5.Flex"
+# flex_ocpus              = 2
+# flex_memory_in_gbs      = 16
+# boot_volume_size_in_gbs = 50
+
+# SSH key. Empty = Terraform generates a key pair (private key is in the state).
+ssh_authorized_key = ""
+# ssh_authorized_key = "ssh-ed25519 AAAA... user@host"
+
+# Network
+# create_vcn           = true
+# vcn_cidr             = "10.0.0.0/16"
+# subnet_cidr          = "10.0.0.0/24"
+# use_static_public_ip = true
+
+# Use an existing VCN and subnet instead
+# create_vcn         = false
+# existing_vcn_id    = "ocid1.vcn.oc1.iad.<unique_id>"
+# existing_subnet_id = "ocid1.subnet.oc1.iad.<unique_id>"
+
+# Firewall (OCI security list)
+# enable_tcp_443       = true
+# tcp_443_source_cidr  = "0.0.0.0/0"
+# enable_tcp_943       = true
+# tcp_943_source_cidr  = "0.0.0.0/0"
+# enable_udp_1194      = true
+# udp_1194_source_cidr = "0.0.0.0/0"
+# enable_tcp_22        = true
+# tcp_22_source_cidr   = "203.0.113.10/32"   # restrict SSH to your own IP
+
+# Access Server Configuration
+# admin_password     = ""   # empty = random. Else 12-64 chars, no $ ` " or \
+# activation_key     = ""   # optional. Empty = use the built-in default key
+# enable_letsencrypt = true
